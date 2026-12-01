@@ -752,7 +752,8 @@ canvas.addEventListener('pointermove', function(e){
   if (!look || e.pointerId !== look.id) return;
   var k = (e.pointerType === 'touch' ? 0.0052 : 0.0036) * (cam.fov / 66);
   if (mode === 'over'){ overAz -= (e.clientX - look.x) * 0.006; overEl = Math.max(0.5, Math.min(1.45, overEl + (e.clientY - look.y) * 0.004)); look.x = e.clientX; look.y = e.clientY; dirty = true; return; }
-  yaw += (e.clientX - look.x) * k; pitch += (e.clientY - look.y) * k;
+  /* drag grabs the room and pulls it, as in most walk-through tours (owner's friends, 2026-12-01: "Not turn the head, but the room") */
+  yaw -= (e.clientX - look.x) * k; pitch -= (e.clientY - look.y) * k;
   pitch = Math.max(-1.25, Math.min(1.25, pitch));
   look.x = e.clientX; look.y = e.clientY; dirty = true;
 });
