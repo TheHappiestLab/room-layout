@@ -744,12 +744,14 @@ addEventListener('blur', function(){ keys = {}; });
 var look = null;
 canvas.addEventListener('pointerdown', function(e){
   if (mode === 'plan') return;
-  look = {id: e.pointerId, x: e.clientX, y: e.clientY}; canvas.classList.add('dragging');
+  look = {id: e.pointerId, x: e.clientX, y: e.clientY, x0: e.clientX, y0: e.clientY, t0: performance.now(), moved: 0}; canvas.classList.add('dragging');
   try { canvas.setPointerCapture(e.pointerId); } catch (err) {}
   canvas.focus({preventScroll: true});
 });
 canvas.addEventListener('pointermove', function(e){
-  if (!look || e.pointerId !== look.id) return;
+  if (!look){ if (e.pointerType === 'mouse'){ hoverAt = {x: e.clientX, y: e.clientY}; } return; }
+  if (e.pointerId !== look.id) return;
+  look.moved = Math.max(look.moved, Math.hypot(e.clientX - look.x0, e.clientY - look.y0));
   var k = (e.pointerType === 'touch' ? 0.0052 : 0.0036) * (cam.fov / 66);
   if (mode === 'over'){ overAz -= (e.clientX - look.x) * 0.006; overEl = Math.max(0.5, Math.min(1.45, overEl + (e.clientY - look.y) * 0.004)); look.x = e.clientX; look.y = e.clientY; dirty = true; return; }
   /* drag grabs the room and pulls it, as in most walk-through tours (owner's friends, 2026-12-01: "Not turn the head, but the room") */
@@ -757,8 +759,59 @@ canvas.addEventListener('pointermove', function(e){
   pitch = Math.max(-1.25, Math.min(1.25, pitch));
   look.x = e.clientX; look.y = e.clientY; dirty = true;
 });
-function endLook(e){ if (look && e.pointerId === look.id){ look = null; canvas.classList.remove('dragging'); } }
+function endLook(e){
+  if (!look || e.pointerId !== look.id) return;
+  var click = e.type === 'pointerup' && look.moved < 7 && performance.now() - look.t0 < 450;
+  look = null; canvas.classList.remove('dragging');
+  if (click) clickGo(e.clientX, e.clientY);
+}
 canvas.addEventListener('pointerup', endLook); canvas.addEventListener('pointercancel', endLook);
+canvas.addEventListener('pointerleave', function(){ hoverAt = null; if (!goal && ring.visible){ ring.visible = false; dirty = true; } });
+
+/* ============ CLICK THE FLOOR TO GO THERE (owner 2026-12-01: "i want to be able to click on the ground where im going to") ============
+   A ring follows the mouse over the floor; a click (a tap on a phone) glides him there at walking pace. A drag still pulls the room. */
+var ray = new THREE.Raycaster(), ndc = new THREE.Vector2(), goal = null, hoverAt = null, hoverT = 0;
+var ring = new THREE.Mesh(new THREE.RingGeometry(0.15, 0.19, 48).rotateX(-Math.PI / 2),
+  new THREE.MeshBasicMaterial({color: 0xffffff, transparent: true, opacity: 0.85, depthWrite: false, toneMapped: false}));
+ring.add(new THREE.Mesh(new THREE.CircleGeometry(0.15, 48).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({color: 0xffffff, transparent: true, opacity: 0.18, depthWrite: false, toneMapped: false})));
+ring.visible = false; ring.renderOrder = 8; scene.add(ring);
+function floorHit(cx, cy){   /* where the pointer meets the room: a spot on the floor he could walk to, or null */
+  var r = canvas.getBoundingClientRect(); ndc.set((cx - r.left) / r.width * 2 - 1, -((cy - r.top) / r.height) * 2 + 1);
+  cam.position.set(pos.x, eyeY, pos.z); cam.rotation.set(-pitch, -yaw, 0); cam.updateMatrixWorld(); ray.setFromCamera(ndc, cam); ray.far = 14;
+  var hits = ray.intersectObjects([shell, furn], true);
+  for (var i = 0; i < hits.length; i++){
+    var h = hits[i], o = h.object; if (!o.visible || o === ring || !h.face) continue;
+    var n = h.face.normal.clone().transformDirection(o.matrixWorld), p = h.point.clone();
+    if (n.y > 0.6 && p.y < m(RISE) + 0.08) return {p: p, floor: true};     /* the floor, a rug or a step */
+    if (n.y > 0.6 && p.y < 0.8) return {p: p, floor: false};               /* a low top (sofa seat, bed): walk up to it */
+    var back = new THREE.Vector3(cam.position.x - p.x, 0, cam.position.z - p.z);   /* a wall or a tall piece: stop just short of it */
+    if (back.lengthSq() < 1e-6) return null; back.setLength(RAD + 0.08); p.add(back); return {p: p, floor: false};
+  }
+  return null;
+}
+function showRing(h){ var p = h.p; ring.position.set(p.x, (h.floor ? p.y : floorAt(p)) + 0.008, p.z); ring.visible = true; dirty = true; }
+function clickGo(cx, cy){
+  if (mode !== 'walk' || !started || SHOT) return;
+  var h = floorHit(cx, cy); if (!h) return;
+  if (seat) standUp();
+  goal = {x: h.p.x, z: h.p.z, stuck: 0}; showRing(h);
+}
+function goStep(dt){
+  var dx = goal.x - pos.x, dz = goal.z - pos.z, d = Math.hypot(dx, dz);
+  if (d < 0.04){ goal = null; ring.visible = false; dirty = true; return; }
+  var speed = Math.min(1.9, 0.35 + d * 2.2), mv = Math.min(d, speed * dt), n = Math.ceil(mv / 0.1) || 1, ox = pos.x, oz = pos.z;
+  for (var i = 0; i < n; i++){ pos.x += dx / d * mv / n; pos.z += dz / d * mv / n; collide(pos); }
+  var got = Math.hypot(pos.x - ox, pos.z - oz);
+  goal.stuck = got < mv * 0.25 ? goal.stuck + dt : 0;
+  if (goal.stuck > 0.3){ goal = null; ring.visible = false; }   /* something is in the way: stop there */
+  dirty = true;
+}
+function hoverStep(now){
+  if (goal || !hoverAt || look || mode !== 'walk' || !started || SHOT || now - hoverT < 70) return;
+  hoverT = now; var h = floorHit(hoverAt.x, hoverAt.y);
+  if (h && h.floor) showRing(h);
+  else if (ring.visible){ ring.visible = false; dirty = true; }
+}
 /* thumb stick */
 var stickEl = $('stick'), knob = $('knob'), sp = null;
 function stickMove(e){
@@ -818,7 +871,7 @@ function standUp(){
 function toggleSit(){
   if (mode !== 'walk' || !started) return;
   if (seat){ standUp(); return; }
-  var st = nearSeat(); if (st){ seat = st; sitT = 0; dirty = true; }
+  var st = nearSeat(); if (st){ seat = st; sitT = 0; goal = null; ring.visible = false; dirty = true; }
 }
 function angTo(a, b){ var d = (a - b) % (2 * Math.PI); if (d > Math.PI) d -= 2 * Math.PI; if (d < -Math.PI) d += 2 * Math.PI; return d; }
 function sitGlide(dt){   /* ease into the seat and turn to face the room */
@@ -848,7 +901,8 @@ function step(dt){
   var s = (keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0) + stick.x;
   var turn = (keys.ArrowRight || keys.KeyE ? 1 : 0) - (keys.ArrowLeft || keys.KeyQ ? 1 : 0);
   if (turn){ yaw += turn * 1.7 * dt; dirty = true; }
-  var l = Math.hypot(f, s); if (l < 0.05) return; if (l > 1){ f /= l; s /= l; }
+  var l = Math.hypot(f, s); if (l < 0.05){ if (goal && !seat) goStep(dt); return; } if (l > 1){ f /= l; s /= l; }
+  if (goal){ goal = null; ring.visible = false; }   /* a walk key or the pad takes over from a click */
   if (seat){ if (sitT > 0.4) standUp(); return; }   /* a walk key or a push of the pad gets him up */
   var sp2 = (keys.ShiftLeft || keys.ShiftRight ? 2.6 : 1.45) * dt;
   var fx = Math.sin(yaw), fz = -Math.cos(yaw), rx = Math.cos(yaw), rz = Math.sin(yaw);
@@ -982,10 +1036,10 @@ var styleSm = document.createElement('style'); styleSm.textContent = 'td small{c
 /* ============ UI ============ */
 var started = false, SHOT = false;
 $('how').innerHTML = TOUCH
-  ? '<li><b>Left thumb</b><span>Push the round pad to walk.</span></li><li><b>Other thumb</b><span>Drag anywhere to look around.</span></li><li><b>Sit</b><span>Walk up to the sofa or the armchair and tap Sit.</span></li>'
-  : '<li><b>Mouse</b><span>Hold the button and drag to look around.</span></li><li><b>W A S D</b><span>Walk. The arrow keys also work: up and down walk, left and right turn.</span></li><li><b>F</b><span>Sit on the sofa or the armchair when you are next to it. F again, or walk, to stand up.</span></li>';
+  ? '<li><b>Tap</b><span>Tap the floor where you want to go.</span></li><li><b>Left thumb</b><span>Or push the round pad to walk.</span></li><li><b>Other thumb</b><span>Drag anywhere to look around.</span></li><li><b>Sit</b><span>Walk up to the sofa or the armchair and tap Sit.</span></li>'
+  : '<li><b>Click</b><span>Click the floor where you want to go. A white ring shows the spot.</span></li><li><b>Drag</b><span>Hold the button and drag to look around.</span></li><li><b>W A S D</b><span>Walk. The arrow keys also work: up and down walk, left and right turn.</span></li><li><b>F</b><span>Sit on the sofa or the armchair when you are next to it. F again, or walk, to stand up.</span></li>';
 if (TOUCH) $('app').classList.add('touch');
-var WALK_HINT = TOUCH ? 'Left pad walks · drag to look' : 'Drag to look · W A S D or arrow keys to walk';
+var WALK_HINT = TOUCH ? 'Tap the floor to go there · drag to look' : 'Click the floor to go there · drag to look · W A S D also walk';
 $('hint').textContent = WALK_HINT;
 $('go').addEventListener('click', function(){ started = true; $('intro').hidden = true; setMode('walk'); canvas.focus({preventScroll: true}); });
 $('b-walk').addEventListener('click', function(){ if (!$('go').disabled && !started){ started = true; $('intro').hidden = true; } setMode('walk'); });
@@ -1024,7 +1078,8 @@ function renderNow(){
 }
 function frame(now){
   var dt = Math.min(0.1, (now - last) / 1000); last = now;
-  step(dt); sitGlide(dt); sitUI();
+  step(dt); sitGlide(dt); sitUI(); hoverStep(now);
+  if (mode !== 'walk' && ring.visible){ ring.visible = false; goal = null; dirty = true; }
   var ty = seat ? m(seat.eye) : floorAt(pos) + EYE; if (Math.abs(ty - eyeY) > 0.0005){ eyeY += (ty - eyeY) * Math.min(1, dt * 9); dirty = true; }
   if (dirty){
     dirty = false;
@@ -1052,6 +1107,7 @@ function fromHash(){
 addEventListener('hashchange', fromHash); fromHash();
 /* small test hooks */
 window.__room = {scene: scene, cam: cam, renderer: renderer, R: R, FURN: FURN, M: M, sun: sun, hemi: hemi, WOBB: WOBB, OBB: OBB,
+  hover: function(cx, cy){ hoverT = 0; hoverAt = {x: cx, y: cy}; hoverStep(performance.now()); return ring.visible ? {x: ring.position.x / I, y: ring.position.z / I} : null; },
   sit: function(){ toggleSit(); return seat ? {seat: seat.label, x: seat.x, y: seat.y, eye: seat.eye} : this.where(); },
   seats: function(){ return SEATS.map(function(s){ return [s.label, Math.round(s.x), Math.round(s.y)]; }); },
   pose: function(x, y, yawDeg, pitchDeg){ seat = null; pos.x = m(x); pos.z = m(y); yaw = yawDeg * Math.PI / 180; pitch = (pitchDeg || 0) * Math.PI / 180; eyeY = floorAt(pos) + EYE; dirty = true; },
